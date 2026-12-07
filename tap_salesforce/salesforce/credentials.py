@@ -28,6 +28,13 @@ def parse_credentials(config):
             _validate_api_type(creds, config.get("api_type"))
             return creds
 
+    # Public OAuth clients have no secret, e.g. the Salesforce CLI's "PlatformCLI" app,
+    # whose refresh token comes from `sf org login web`. Salesforce rejects any secret
+    # sent with them (invalid_client), so client_id + refresh_token is a complete set.
+    # Checked last so that no config that already resolves changes behaviour.
+    if config.get("client_id") and config.get("refresh_token"):
+        return OAuthCredentials(config["client_id"], None, config["refresh_token"])
+
     raise Exception("Cannot create credentials from config.")
 
 
@@ -99,7 +106,8 @@ class SalesforceAuthOAuth(SalesforceAuth):
 
     @property
     def _login_body(self):
-        return {"grant_type": "refresh_token", **self._credentials._asdict()}
+        # Leave out client_secret when it's empty: public clients must not send one.
+        return {"grant_type": "refresh_token", **{k: v for k, v in self._credentials._asdict().items() if v}}
 
     @property
     def _login_url(self):
@@ -111,6 +119,7 @@ class SalesforceAuthOAuth(SalesforceAuth):
         return login_url
 
     def login(self):
+        resp = None
         try:
             LOGGER.info("Attempting login via OAuth2")
 
@@ -128,7 +137,9 @@ class SalesforceAuthOAuth(SalesforceAuth):
             self._instance_url = auth["instance_url"]
         except Exception as e:
             error_message = str(e)
-            if resp:
+            # `if resp:` is False for any 4xx/5xx Response, which dropped Salesforce's
+            # error body (e.g. invalid_grant) from exactly the failures that need it.
+            if resp is not None:
                 error_message = error_message + f", Response from Salesforce: {resp.text}"
             raise Exception(error_message) from e
         finally:
