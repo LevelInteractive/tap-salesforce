@@ -46,6 +46,8 @@ pip install git+https://github.com/MeltanoLabs/tap-salesforce.git
 }
 ```
 
+`client_secret` can be left out for a public OAuth client, one that has no secret, such as the Salesforce CLI's `PlatformCLI` app (refresh token from `sf org login web`). Salesforce rejects any secret sent with a public client. A config with only `client_id` and `refresh_token` is used only when no other credential set in it is complete.
+
 **Required for username/password based authentication**
 ```
 {
