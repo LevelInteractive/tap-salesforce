@@ -5,6 +5,7 @@ import singer.utils as singer_utils
 from requests.exceptions import RequestException
 from singer import Transformer, metadata, metrics
 
+from tap_salesforce.salesforce import BULK2_API_TYPE
 from tap_salesforce.salesforce.bulk import Bulk
 
 LOGGER = singer.get_logger()
@@ -103,6 +104,11 @@ def resume_syncing_bulk_query(sf, catalog_entry, job_id, state, counter):
         singer.write_state(state)
 
 
+def is_newer_in_range(value, highest_seen, start_time):
+    """True when value is a timestamp no later than the run's start and newer than highest_seen."""
+    return bool(value) and value <= start_time and (highest_seen is None or value > highest_seen)
+
+
 def sync_stream(sf, catalog_entry, state, state_msg_threshold):
     stream = catalog_entry["stream"]
 
@@ -128,6 +134,16 @@ def sync_records(sf, catalog_entry, state, counter, state_msg_threshold):
     activate_version_message = singer.ActivateVersionMessage(stream=(stream_alias or stream), version=stream_version)
 
     start_time = singer_utils.now()
+
+    # Bulk API 2.0 queries carry no ORDER BY (see Bulk2._create_job), so rows
+    # arrive in no particular order. The last row's timestamp is then not the
+    # newest one: saving it can hold the bookmark back (rows pulled again), and
+    # a mid-run state message can move it past rows not yet read, which an
+    # interrupted run would then skip. So for BULK2 keep the newest timestamp
+    # seen and save it once, after every row has been emitted.
+    unordered = sf.api_type == BULK2_API_TYPE and not sf.pk_chunking
+    highest_seen = None
+    highest_seen_value = None
 
     LOGGER.info("Syncing Salesforce data for stream %s", stream)
 
@@ -164,6 +180,10 @@ def sync_records(sf, catalog_entry, state, counter, state_msg_threshold):
 
                 if counter.value % state_msg_threshold == 0:
                     singer.write_state(state)
+        elif unordered:
+            if is_newer_in_range(replication_key_value, highest_seen, start_time):
+                highest_seen = replication_key_value
+                highest_seen_value = rec[replication_key]
         # Before writing a bookmark, make sure Salesforce has not given us a
         # record with one outside our range
         elif replication_key_value and replication_key_value <= start_time:
@@ -183,14 +203,30 @@ def sync_records(sf, catalog_entry, state, counter, state_msg_threshold):
         singer.write_message(activate_version_message)
         state = singer.write_bookmark(state, catalog_entry["tap_stream_id"], "version", None)
 
+    write_end_of_run_bookmark(sf, state, catalog_entry, replication_key, chunked_bookmark, highest_seen_value)
+
+
+def write_end_of_run_bookmark(sf, state, catalog_entry, replication_key, chunked_bookmark, highest_seen_value):
+    """Write the bookmarks that are only safe once every row is out."""
     # If pk_chunking is set, only write a bookmark at the end
     if sf.pk_chunking:
         # Write a bookmark with the highest value we've seen
-        state = singer.write_bookmark(
+        singer.write_bookmark(
             state,
             catalog_entry["tap_stream_id"],
             replication_key,
             singer_utils.strftime(chunked_bookmark),
+        )
+    # Unordered BULK2 rows: only reached once every row is out, so an
+    # interrupted run keeps the old bookmark and pulls again rather than
+    # skipping. highest_seen_value is set only on that path, and is the row's
+    # own value, in the same format the ordered path saves.
+    elif highest_seen_value is not None:
+        singer.write_bookmark(
+            state,
+            catalog_entry["tap_stream_id"],
+            replication_key,
+            highest_seen_value,
         )
 
 
